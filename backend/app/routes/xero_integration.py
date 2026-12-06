@@ -14,7 +14,15 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import get_current_user, record_audit, resolve_practice_scope
-from app.models.crm_models import Client, User, XeroConnection, XeroContact, XeroInvoice, XeroSyncLog
+from app.models.crm_models import (
+    Practice,
+    Client,
+    User,
+    XeroConnection,
+    XeroContact,
+    XeroInvoice,
+    XeroSyncLog,
+)
 from app.services.xero_service import (
     encrypt_token, exchange_authorization_code, get_authorization_url,
     get_valid_access_token, get_xero_connections, xero_api_get,
@@ -23,12 +31,21 @@ from app.services.xero_service import (
 router = APIRouter(prefix="/xero", tags=["Xero Integration"])
 
 
-def _practice_id(user: User) -> int:
+def _practice_id(
+    user: User,
+    requested_practice_id: int | None = None,
+) -> int:
     if user.role not in {"admin", "practice"}:
         raise HTTPException(status_code=403, detail="Not authorized")
-    practice_id = resolve_practice_scope(user)
+
+    practice_id = resolve_practice_scope(user, requested_practice_id)
+
     if practice_id is None:
-        raise HTTPException(status_code=403, detail="Practice assignment required")
+        raise HTTPException(
+            status_code=403,
+            detail="Admin must select a practice to access Xero",
+        )
+
     return practice_id
 
 
@@ -106,64 +123,165 @@ def _match_client_by_email(db: Session, practice_id: int, email: str | None):
 
 
 @router.get("/connect")
-def connect_xero(current_user: User = Depends(get_current_user)):
+def connect_xero(
+    practice_id: int | None = Query(None, ge=1),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     if not settings.XERO_CLIENT_ID or not settings.XERO_CLIENT_SECRET:
-        raise HTTPException(status_code=503, detail="Xero credentials not configured")
-    practice_id = _practice_id(current_user)
-    return {"authorization_url": get_authorization_url(create_oauth_state(current_user.id, practice_id))}
+        raise HTTPException(
+            status_code=503,
+            detail="Xero credentials not configured",
+        )
+
+    selected_practice_id = _practice_id(current_user, practice_id)
+
+    practice = (
+        db.query(Practice)
+        .filter(Practice.id == selected_practice_id)
+        .first()
+    )
+
+    if not practice:
+        raise HTTPException(status_code=404, detail="Practice not found")
+
+    state = create_oauth_state(current_user.id, selected_practice_id)
+
+    return {
+        "authorization_url": get_authorization_url(state)
+    }
 
 
 @router.get("/callback")
-def xero_callback(code: str | None = Query(None), state: str | None = Query(None), error: str | None = Query(None), db: Session = Depends(get_db)):
+def xero_callback(
+    code: str | None = Query(None),
+    state: str | None = Query(None),
+    error: str | None = Query(None),
+    db: Session = Depends(get_db),
+):
     if error:
         return _frontend_redirect("cancelled")
+
     if not code or not state:
         return _frontend_redirect("failed")
+
     try:
         payload = verify_oauth_state(state)
-        user = db.query(User).filter(User.id == int(payload["user_id"]), User.status == "active").first()
-        if not user or user.role not in {"admin", "practice"} or user.practice_id != int(payload["practice_id"]):
+
+        try:
+            selected_practice_id = int(payload["practice_id"])
+            user_id = int(payload["user_id"])
+        except (KeyError, TypeError, ValueError):
             return _frontend_redirect("unauthorized")
+
+        if selected_practice_id <= 0:
+            return _frontend_redirect("unauthorized")
+
+        user = (
+            db.query(User)
+            .filter(
+                User.id == user_id,
+                User.status == "active",
+            )
+            .first()
+        )
+
+        if not user or user.role not in {"admin", "practice"}:
+            return _frontend_redirect("unauthorized")
+
+        # Practice users can connect only their assigned practice.
+        if (
+            user.role == "practice"
+            and user.practice_id != selected_practice_id
+        ):
+            return _frontend_redirect("unauthorized")
+
+        # Admins must select an existing practice.
+        practice = (
+            db.query(Practice)
+            .filter(Practice.id == selected_practice_id)
+            .first()
+        )
+
+        if not practice:
+            return _frontend_redirect("unauthorized")
+
         token_data = exchange_authorization_code(code)
-        access, refresh = token_data.get("access_token"), token_data.get("refresh_token")
+
+        access = token_data.get("access_token")
+        refresh = token_data.get("refresh_token")
+
         if not access or not refresh:
             return _frontend_redirect("failed")
+
         tenants = get_xero_connections(access)
+
         if not tenants:
             return _frontend_redirect("no_tenant")
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=int(token_data.get("expires_in", 1800)))
+
+        expires_at = datetime.now(timezone.utc) + timedelta(
+            seconds=int(token_data.get("expires_in", 1800))
+        )
+
         for tenant in tenants:
             tenant_id = tenant.get("tenantId")
+
             if not tenant_id:
                 continue
-            row = db.query(XeroConnection).filter(XeroConnection.practice_id == user.practice_id, XeroConnection.tenant_id == tenant_id).first()
+
+            row = (
+                db.query(XeroConnection)
+                .filter(
+                    XeroConnection.practice_id == selected_practice_id,
+                    XeroConnection.tenant_id == tenant_id,
+                )
+                .first()
+            )
+
             if row is None:
-                row = XeroConnection(practice_id=user.practice_id, tenant_id=tenant_id)
+                row = XeroConnection(
+                    practice_id=selected_practice_id,
+                    tenant_id=tenant_id,
+                )
                 db.add(row)
+
             row.connected_by_user_id = user.id
-            row.tenant_name = tenant.get("tenantName") or "Xero organisation"
+            row.tenant_name = (
+                tenant.get("tenantName") or "Xero organisation"
+            )
             row.access_token = encrypt_token(access)
             row.refresh_token = encrypt_token(refresh)
             row.expires_at = expires_at
             row.scopes = settings.XERO_SCOPES
             row.status = "connected"
+
         db.commit()
         return _frontend_redirect("connected")
+
     except Exception:
         db.rollback()
         return _frontend_redirect("failed")
 
 
 @router.get("/connections")
-def list_xero_connections(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    pid = _practice_id(current_user)
+def list_xero_connections(
+    practice_id: int | None = Query(None, ge=1),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    pid = _practice_id(current_user, practice_id)
     rows = db.query(XeroConnection).filter(XeroConnection.practice_id == pid).order_by(XeroConnection.id.desc()).all()
     return [{"id": x.id, "tenant_name": x.tenant_name, "status": x.status, "scopes": x.scopes, "last_sync_at": x.last_sync_at, "created_at": x.created_at} for x in rows]
 
 
 @router.delete("/connections/{connection_id}")
-def disconnect_xero(connection_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    pid = _practice_id(current_user)
+def disconnect_xero(
+    connection_id: int,
+    practice_id: int | None = Query(None, ge=1),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    pid = _practice_id(current_user, practice_id)
     row = db.query(XeroConnection).filter(XeroConnection.id == connection_id, XeroConnection.practice_id == pid).first()
     if not row:
         raise HTTPException(status_code=404, detail="Xero connection not found")
@@ -175,15 +293,25 @@ def disconnect_xero(connection_id: int, current_user: User = Depends(get_current
 
 
 @router.get("/contacts")
-def list_xero_contacts(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    pid = _practice_id(current_user)
+def list_xero_contacts(
+    practice_id: int | None = Query(None, ge=1),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    pid = _practice_id(current_user, practice_id)
     rows = db.query(XeroContact).filter(XeroContact.practice_id == pid).order_by(XeroContact.id.desc()).limit(500).all()
     return [{"id": r.id, "connection_id": r.connection_id, "contact_id": r.contact_id, "customer_name": r.customer_name, "email": r.email, "phone": r.phone, "client_id": r.client_id, "status": r.status} for r in rows]
 
 
 @router.post("/contacts/{contact_row_id}/match")
-def match_xero_contact(contact_row_id: int, client_id: int = Query(...), current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    pid = _practice_id(current_user)
+def match_xero_contact(
+    contact_row_id: int,
+    client_id: int = Query(...),
+    practice_id: int | None = Query(None, ge=1),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    pid = _practice_id(current_user, practice_id)
     contact = db.query(XeroContact).filter(XeroContact.id == contact_row_id, XeroContact.practice_id == pid).first()
     client = db.query(Client).filter(Client.id == client_id, Client.practice_id == pid).first()
     if not contact or not client:
@@ -197,8 +325,13 @@ def match_xero_contact(contact_row_id: int, client_id: int = Query(...), current
 
 
 @router.post("/sync")
-def sync_xero(connection_id: int = Query(...), current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    pid = _practice_id(current_user)
+def sync_xero(
+    connection_id: int = Query(...),
+    practice_id: int | None = Query(None, ge=1),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    pid = _practice_id(current_user, practice_id)
     connection = db.query(XeroConnection).filter(XeroConnection.id == connection_id, XeroConnection.practice_id == pid, XeroConnection.status == "connected").first()
     if not connection:
         raise HTTPException(status_code=404, detail="Connected Xero organisation not found")
@@ -297,7 +430,11 @@ def sync_xero(connection_id: int = Query(...), current_user: User = Depends(get_
 
 
 @router.get("/sync-logs")
-def list_xero_sync_logs(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    pid = _practice_id(current_user)
+def list_xero_sync_logs(
+    practice_id: int | None = Query(None, ge=1),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    pid = _practice_id(current_user, practice_id)
     rows = db.query(XeroSyncLog).filter(XeroSyncLog.practice_id == pid).order_by(XeroSyncLog.id.desc()).limit(100).all()
     return [{"id": r.id, "connection_id": r.connection_id, "sync_type": r.sync_type, "status": r.status, "records_synced": r.records_synced, "message": r.message, "started_at": r.started_at, "completed_at": r.completed_at} for r in rows]

@@ -86,26 +86,91 @@ def client_profitability(current_user: User = Depends(require_roles("admin", "pr
 
 
 @router.get("/xero/invoices")
-def list_xero_invoices(current_user: User = Depends(require_roles("admin", "practice", "staff")), db: Session = Depends(get_db)):
-    pid = resolve_practice_scope(current_user)
-    q = db.query(XeroInvoice)
-    if pid is not None:
-        q = q.filter(XeroInvoice.practice_id == pid)
-    return q.order_by(XeroInvoice.id.desc()).all()
+def list_xero_invoices(
+    practice_id: int | None = Query(None, ge=1),
+    current_user: User = Depends(require_roles("admin", "practice", "staff")),
+    db: Session = Depends(get_db),
+):
+    pid = resolve_practice_scope(current_user, practice_id)
+
+    if pid is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Practice selection required",
+        )
+
+    return (
+        db.query(XeroInvoice)
+        .filter(XeroInvoice.practice_id == pid)
+        .order_by(XeroInvoice.id.desc())
+        .all()
+    )
+
 
 
 @router.post("/xero/invoices", status_code=status.HTTP_201_CREATED)
-def create_xero_invoice(payload: InvoiceCreate, current_user: User = Depends(require_roles("admin", "practice", "staff")), db: Session = Depends(get_db)):
-    client = db.query(Client).filter(Client.id == payload.client_id).first()
+def create_xero_invoice(
+    payload: InvoiceCreate,
+    current_user: User = Depends(
+        require_roles("admin", "practice", "staff")
+    ),
+    db: Session = Depends(get_db),
+):
+    # Find the CRM client
+    client = (
+        db.query(Client)
+        .filter(Client.id == payload.client_id)
+        .first()
+    )
+
     if not client:
-        raise HTTPException(status_code=404, detail="Client not found")
-    pid = resolve_practice_scope(current_user, payload.practice_id or client.practice_id)
+        raise HTTPException(
+            status_code=404,
+            detail="Client not found",
+        )
+
+    # Resolve and validate practice access
+    requested_practice_id = (
+        payload.practice_id
+        if payload.practice_id is not None
+        else client.practice_id
+    )
+
+    pid = resolve_practice_scope(
+        current_user,
+        requested_practice_id,
+    )
+
     if pid != client.practice_id:
-        raise HTTPException(status_code=404, detail="Client not found")
-    if db.query(XeroInvoice).filter(XeroInvoice.invoice_number == payload.invoice_number.strip()).first():
-        raise HTTPException(status_code=400, detail="Invoice number exists")
-    vat = round(payload.subtotal * (payload.vat_rate / 100.0), 2)
+        raise HTTPException(
+            status_code=404,
+            detail="Client not found",
+        )
+
+    # Check duplicate invoice number within the same practice
+    existing_invoice = (
+        db.query(XeroInvoice)
+        .filter(
+            XeroInvoice.practice_id == pid,
+            XeroInvoice.invoice_number == payload.invoice_number.strip(),
+        )
+        .first()
+    )
+
+    if existing_invoice:
+        raise HTTPException(
+            status_code=400,
+            detail="Invoice number already exists in this practice",
+        )
+
+    # Calculate VAT and total
+    vat = round(
+        payload.subtotal * (payload.vat_rate / 100.0),
+        2,
+    )
     total = round(payload.subtotal + vat, 2)
+
+    # Create invoice in CRM database
     inv = XeroInvoice(
         practice_id=pid,
         client_id=client.id,
@@ -119,25 +184,71 @@ def create_xero_invoice(payload: InvoiceCreate, current_user: User = Depends(req
         currency=payload.currency,
         status="AUTHORISED",
     )
+
     db.add(inv)
     db.commit()
     db.refresh(inv)
-    record_audit(db, user=current_user, action="CREATE_XERO_INVOICE", entity_type="xero_invoice", entity_id=str(inv.id), practice_id=pid)
-    return {column.name: getattr(inv, column.name) for column in XeroInvoice.__table__.columns}
+
+    record_audit(
+        db,
+        user=current_user,
+        action="CREATE_XERO_INVOICE",
+        entity_type="xero_invoice",
+        entity_id=str(inv.id),
+        practice_id=pid,
+    )
+
+    return {
+        column.name: getattr(inv, column.name)
+        for column in XeroInvoice.__table__.columns
+    }
+
 
 
 @router.patch("/xero/invoices/{invoice_id}/pay")
-def record_xero_payment(invoice_id: int, paid_amount: float, current_user: User = Depends(require_roles("admin", "practice", "staff")), db: Session = Depends(get_db)):
-    inv = db.query(XeroInvoice).filter(XeroInvoice.id == invoice_id).first()
+def record_xero_payment(
+    invoice_id: int,
+    paid_amount: float,
+    practice_id: int | None = Query(None, ge=1),
+    current_user: User = Depends(require_roles("admin", "practice", "staff")),
+    db: Session = Depends(get_db),
+):
+    pid = resolve_practice_scope(current_user, practice_id)
+
+    if pid is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Practice selection required",
+        )
+
+    inv = (
+        db.query(XeroInvoice)
+        .filter(
+            XeroInvoice.id == invoice_id,
+            XeroInvoice.practice_id == pid,
+        )
+        .first()
+    )
+
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    resolve_practice_scope(current_user, inv.practice_id)
+
     if paid_amount < 0 or paid_amount > inv.total_amount:
-        raise HTTPException(status_code=422, detail="Payment must be between zero and the outstanding invoice total")
+        raise HTTPException(
+            status_code=422,
+            detail="Payment must be between zero and the outstanding invoice total",
+        )
+
     inv.paid_amount = round(paid_amount, 2)
-    inv.status = "PAID" if inv.paid_amount >= inv.total_amount else ("PARTIAL" if inv.paid_amount > 0 else "AUTHORISED")
+    inv.status = (
+        "PAID"
+        if inv.paid_amount >= inv.total_amount
+        else ("PARTIAL" if inv.paid_amount > 0 else "AUTHORISED")
+    )
+
     db.commit()
     db.refresh(inv)
+
     return inv
 
 

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from cryptography.fernet import Fernet
+from fastapi import HTTPException
 
 from app.core.config import settings
 from app.models.crm_models import XeroConnection
@@ -18,7 +19,12 @@ from app.services.xero_service import (
     decrypt_token,
     get_valid_access_token,
 )
-
+from app.routes.xero_integration import (
+    create_oauth_state,
+    verify_oauth_state,
+    _parse_xero_date,
+    _practice_id,
+)
 
 class TestXeroIntegrationUnit(unittest.TestCase):
 
@@ -108,8 +114,35 @@ class TestXeroIntegrationUnit(unittest.TestCase):
         parsed = _parse_xero_date("2026-12-06T00:00:00Z")
         self.assertEqual(parsed.isoformat(), "2026-12-06")
 
+    
     def test_08_invalid_xero_date(self):
         self.assertIsNone(_parse_xero_date("not-a-date"))
+
+    def test_09_admin_must_select_practice(self):
+        admin = SimpleNamespace(role="admin", practice_id=None)
+
+        with self.assertRaises(HTTPException) as context:
+            _practice_id(admin)
+
+        self.assertEqual(context.exception.status_code, 403)
+
+    def test_10_admin_can_select_practice(self):
+        admin = SimpleNamespace(role="admin", practice_id=None)
+
+        self.assertEqual(_practice_id(admin, 10), 10)
+
+    def test_11_practice_user_uses_assigned_practice(self):
+        user = SimpleNamespace(role="practice", practice_id=10)
+
+        self.assertEqual(_practice_id(user), 10)
+
+    def test_12_practice_user_cannot_access_other_practice(self):
+        user = SimpleNamespace(role="practice", practice_id=10)
+
+        with self.assertRaises(HTTPException) as context:
+            _practice_id(user, 20)
+
+        self.assertEqual(context.exception.status_code, 403)
 
 
 if __name__ == "__main__":
