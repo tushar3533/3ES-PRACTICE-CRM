@@ -1,0 +1,1 @@
+The original legacy SQL backup was intentionally excluded from this shareable handover package because it may contain customer/business data. The current migration report records 112 legacy tables and 22 mapped core SQLAlchemy models. Historical data import and full schema parity must be completed and verified separately before claiming a complete production migration.

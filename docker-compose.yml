@@ -1,0 +1,58 @@
+services:
+  db:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-es_crm}
+      MYSQL_USER: ${MYSQL_USER:-crm_user}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD must be set in .env}
+    ports:
+      - "${DB_PORT:-3307}:3306"
+    volumes:
+      - es_crm_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u$$MYSQL_USER -p$$MYSQL_PASSWORD || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_NAME: ${APP_NAME:-3ES Practice Intelligence CRM}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY must be set in .env}
+      DATABASE_URL: mysql+pymysql://${MYSQL_USER:-crm_user}:${MYSQL_PASSWORD}@db:3306/${MYSQL_DATABASE:-es_crm}?charset=utf8mb4
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      XERO_CLIENT_ID: "${XERO_CLIENT_ID}"
+      XERO_CLIENT_SECRET: "${XERO_CLIENT_SECRET}"
+      XERO_REDIRECT_URI: "${XERO_REDIRECT_URI:-http://localhost:8000/api/v1/xero/callback}"
+      XERO_FRONTEND_RETURN_URL: "${XERO_FRONTEND_RETURN_URL:-http://localhost:3000/practice/xero}"
+      XERO_SCOPES: "${XERO_SCOPES:-openid profile email offline_access accounting.contacts.read accounting.invoices.read}"
+      XERO_TOKEN_ENCRYPTION_KEY: "${XERO_TOKEN_ENCRYPTION_KEY}"
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - es_crm_uploads:/app/uploads
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+
+volumes:
+  es_crm_mysql_data:
+  es_crm_uploads:
