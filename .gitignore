@@ -8,5 +8,5 @@ venv/
 node_modules/
 dist/
 build/
-
 backend/legacy_backup/
+*.zip
